@@ -1,0 +1,255 @@
+---
+title: "At Similar Vaccine Coverage, Does Measles Outbreak Risk Differ by Region?"
+author: "Yilin Bai"
+date: "December 2026"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_download: true
+---
+
+```{r, warning = FALSE, message = FALSE}
+# Load any R Packages you may need
+library(tidyverse)
+library(mosaic)
+library(infer)
+```
+
+```{r, echo = FALSE, warning = FALSE, message = FALSE}
+# Load any datasets you may need
+measles <- read.csv("measles_vaccine_2024.csv")
+
+# 0/1 version of the response for logistic regression (1 = large outbreak)
+measles <- measles %>%
+  mutate(large_outbreak01 = ifelse(large_outbreak == "Yes", 1, 0))
+```
+
+# Introduction
+
+Measles vaccine coverage is the main protection against measles outbreaks, but countries with similar coverage do not always have similar outbreaks. This project asks:
+
+**At similar levels of measles vaccine (MCV1) coverage, does the risk of a large measles outbreak differ across WHO regions?**
+
+In other words: after accounting for MCV1 coverage, is WHO region still associated with whether a country had a large measles outbreak in 2024?
+
+# Data
+
+## Source
+
+All data were downloaded directly from WHO's Immunization Data portal (accessed Nov 18, 2026), year = 2024, all countries:
+
+- **Measles reported cases and incidence** (two exports: case counts, and incidence per 1,000,000 population): <https://immunizationdata.who.int/global/wiise-detail-page/measles-reported-cases-and-incidence?GROUP=Countries&YEAR=>
+- **Measles vaccination coverage** (MCV1 and MCV2): <https://immunizationdata.who.int/global/wiise-detail-page/measles-vaccination-coverage?CODE=Global&GROUP=Countries&ANTIGEN=MCV1+MCV2&YEAR=>
+
+Each country's ministry of health reports its confirmed measles cases to WHO and UNICEF through the Joint Reporting Form on Immunization. WHO computes incidence as confirmed cases per 1,000,000 population. Vaccine coverage comes from the WHO/UNICEF Estimates of National Immunization Coverage (WUENIC), which combine government-reported data with household surveys.
+
+## Data cleaning
+
+- **Vaccine coverage:** The coverage file reports three versions of each country's coverage (administrative, official, and WUENIC). I used only WUENIC, because it is comparable across countries, while administrative data can be biased (23 countries report over 100%).
+- **Case data:** The case file lists 211 countries and territories. I removed 19 territories that are not WHO member states and 10 member states with no 2024 data. The United States is not included, because it does not appear in WHO's 2024 measles case data.
+- I joined the files by country and added each country's WHO region. The CSV files were merged with assistance from Claude.
+
+The final dataset has **182 countries**, one row per country, all from 2024, with complete case, incidence, and MCV1 data.
+
+```{r}
+nrow(measles)
+glimpse(measles)
+```
+
+## Variables
+
+- **Response:** `large_outbreak` (Yes/No). "Yes" if incidence is at least 20 cases per million, the threshold WHO's Immunization Agenda 2030 uses for a large or disruptive measles outbreak. I use incidence rather than case counts so that countries with different population sizes are comparable. For logistic regression, I recode it as `large_outbreak01` (1 = Yes, 0 = No).
+- **Explanatory 1:** `who_region`, categorical with 6 levels (AFRO, AMRO, EMRO, EURO, SEARO, WPRO).
+- **Explanatory 2:** `mcv1_coverage`, numeric (%): percent of children who received the first dose of measles vaccine. I do not use MCV2 because 4 countries are missing it.
+
+This is an **observational study**, so I can describe associations but cannot claim cause and effect.
+
+## Real-data confirmation
+
+The data come straight from WHO, the organization that collects them. The distributions also look like real life: measles incidence is very right-skewed, with many countries at or near 0, so I plot it on a log scale.
+
+```{r}
+ggplot(measles, aes(x = log10(measles_incidence_per_million + 1))) +
+  geom_histogram(bins = 30) +
+  labs(title = "Distribution of measles incidence, 2024",
+       x = "log10(cases per million + 1)",
+       y = "Number of countries")
+```
+
+# Exploratory Data Analysis
+
+```{r}
+measles_table <- tally(large_outbreak ~ who_region, data = measles)
+measles_table
+```
+
+```{r}
+gf_bar(~ who_region, fill = ~ large_outbreak,
+       data = measles, position = "fill") %>%
+  gf_labs(title = "Proportion of countries with a large outbreak, by WHO region",
+          x = "WHO region", y = "Proportion")
+```
+
+The proportion of countries with a large outbreak varies a lot by region. AFRO and EMRO are around 50%, while **no country in the Americas (AMRO) had a large outbreak**.
+
+# Methods
+
+1. **Chi-square test:** Check whether large outbreaks happen more often in some WHO regions than in others, without looking at vaccine coverage yet.
+2. **Logistic regression:** Regions also differ in vaccine coverage, so a regional difference in outbreaks could simply be a coverage difference. To separate the two, I model whether a country had a large outbreak using MCV1 coverage and WHO region together. I use logistic regression because the response has only two outcomes.
+
+# Chi-square Test
+
+**Hypotheses**
+
+- H₀: WHO region and large outbreak are independent.
+- Hₐ: WHO region and large outbreak are associated.
+
+## Checking conditions
+
+- **Independence:** Each row is one country, and I use only 2024 data, so no country is measured twice. (Measles can still spread between neighboring countries, so independence may not hold perfectly.)
+- **Expected counts:** The chi-square approximation needs every expected count to be at least 5.
+
+```{r}
+chisq.test(measles_table)$expected
+```
+
+One expected count (SEARO, Yes = 3.69) is below 5, so the chi-square approximation may not be accurate. I therefore use a **permutation test**, which builds the null distribution from the data instead of relying on the chi-square distribution.
+
+## Theory-based test (for comparison)
+
+```{r, warning = FALSE}
+test <- chisq.test(measles_table)
+test
+
+# Observed minus expected counts
+test$observed - test$expected
+```
+## Permutation test
+
+```{r}
+set.seed(239)
+
+chisq_stat <- measles |>
+  specify(response = large_outbreak, explanatory = who_region) |>
+  calculate(stat = "Chisq")
+
+null_distribution_measles <- measles |>
+  specify(response = large_outbreak, explanatory = who_region) |>
+  hypothesize(null = "independence") |>
+  generate(reps = 1000, type = "permute") |>
+  calculate(stat = "Chisq")
+
+visualize(null_distribution_measles) +
+  shade_p_value(obs_stat = chisq_stat, direction = "greater")
+
+get_p_value(null_distribution_measles,
+            obs_stat = chisq_stat,
+            direction = "greater")
+```
+
+The p-value is less than 0.001.
+
+**Conclusion:** We reject H₀. The proportion of countries with a large outbreak differs across WHO regions. However, this test does not account for vaccine coverage, so I turn to logistic regression next.
+
+# Logistic Regression
+
+**Hypotheses**
+
+- H₀: After accounting for MCV1 coverage, WHO region is not associated with large-outbreak risk.
+- Hₐ: After accounting for MCV1 coverage, WHO region is still associated with large-outbreak risk.
+
+I fit three models:
+
+model 0: `large_outbreak01 ~ mcv1_coverage`
+
+model 1: `large_outbreak01 ~ mcv1_coverage + who_region`
+
+model 2: `large_outbreak01 ~ mcv1_coverage * who_region`
+
+## Model 0: coverage only
+
+```{r}
+model0 <- glm(large_outbreak01 ~ mcv1_coverage,
+              data = measles, family = binomial)
+summary(model0)
+```
+
+## Model 1: coverage + region
+
+```{r}
+model1 <- glm(large_outbreak01 ~ mcv1_coverage + who_region,
+              data = measles, family = binomial)
+summary(model1)
+```
+
+## Model 2: interaction
+
+```{r}
+model2 <- glm(large_outbreak01 ~ mcv1_coverage * who_region,
+              data = measles, family = binomial)
+summary(model2)
+```
+
+## Comparing the models
+
+**Likelihood ratio tests**
+
+```{r}
+# Does adding region improve the model?
+anova(model0, model1, test = "Chisq")
+```
+
+```{r}
+# Does the effect of coverage differ by region?
+anova(model1, model2, test = "Chisq")
+```
+
+**AIC** (lower is better)
+
+```{r}
+AIC(model0, model1, model2)
+```
+
+- **Model 0 vs. model 1:** Adding region significantly improves the model(p < 0.001).
+- **Model 1 vs. model 2:** The interaction does not significantly improve the model(p = 0.33). 
+- **AIC** also chooses model 1 (192.1<196.4<216.2).
+
+So model 1 is the best model, and we reject H₀: at similar coverage, outbreak risk differs across WHO regions.
+
+## Is that true? Sensitivity check without AMRO
+
+The AMRO coefficient could not be estimated, and AMRO contributed more than half of the chi-square statistic. To see whether the regional effect comes only from the Americas, I refit models 0 and 1 without AMRO.
+
+```{r}
+measles_noAMRO <- measles %>% filter(who_region != "AMRO")
+
+m0_noAMRO <- glm(large_outbreak01 ~ mcv1_coverage,
+                 data = measles_noAMRO, family = binomial)
+m1_noAMRO <- glm(large_outbreak01 ~ mcv1_coverage + who_region,
+                 data = measles_noAMRO, family = binomial)
+
+anova(m0_noAMRO, m1_noAMRO, test = "Chisq")
+```
+
+Without AMRO, region is **no longer significant** (p = 0.12). The overall regional effect is driven mainly by the Americas. Among the other five regions, I did not find strong evidence that outbreak risk differs at similar coverage, although the small number of countries in some regions limits the power of this test.
+
+# Conclusion
+
+- **Higher vaccination coverage is associated with a lower risk of large outbreaks**.
+- **At similar coverage, the Americas stand out because no AMRO country in the dataset had a large outbreak**.
+- **After excluding AMRO, there is insufficient evidence that outbreak risk differs across the remaining five WHO regions**. 
+
+# Limitations
+
+- **Missing United States:** The United States does not appear in WHO's 2024 measles case data, so the result for the Americas does not reflect the U.S.
+- **Small countries:** In very small countries, a few cases can cross the 20-per-million threshold. For example, Monaco and San Marino each had only 2 cases but were classified as large outbreaks.
+- **One year only:** I used only 2024 to avoid measuring the same country twice, so the results may not hold for other years. Measles can also spread between neighboring countries, so countries are not fully independent.
+
+# References
+
+- World Health Organization. Measles reported cases and incidence. WHO Immunization Data portal (accessed Nov 18, 2026): <https://immunizationdata.who.int/global/wiise-detail-page/measles-reported-cases-and-incidence>
+- WHO/UNICEF Estimates of National Immunization Coverage (WUENIC). WHO Immunization Data portal (accessed Nov 18, 2026): <https://immunizationdata.who.int/global/wiise-detail-page/measles-vaccination-coverage>
+- World Health Organization. Immunization Agenda 2030: measles large or disruptive outbreak indicator (≥ 20 cases per million).
+- Claude was used to merge the downloaded WHO files into `measles_vaccine_2024.csv`.
